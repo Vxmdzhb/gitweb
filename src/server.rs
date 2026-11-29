@@ -344,6 +344,10 @@ pub enum Action {
     LogJson,
     /// `commit.json` — one commit and its diff as JSON.
     CommitJson,
+    /// `blame.json` — per-line authorship as JSON.
+    BlameJson,
+    /// `releases.json` — the newest tags with their notes, as JSON.
+    ReleasesJson,
 }
 
 impl Action {
@@ -376,6 +380,8 @@ impl Action {
             Action::BlobJson => "blob.json",
             Action::LogJson => "log.json",
             Action::CommitJson => "commit.json",
+            Action::BlameJson => "blame.json",
+            Action::ReleasesJson => "releases.json",
         }
     }
 
@@ -389,6 +395,8 @@ impl Action {
                 | Action::BlobJson
                 | Action::LogJson
                 | Action::CommitJson
+                | Action::BlameJson
+                | Action::ReleasesJson
         )
     }
 
@@ -421,6 +429,8 @@ impl Action {
             Action::BlobJson,
             Action::LogJson,
             Action::CommitJson,
+            Action::BlameJson,
+            Action::ReleasesJson,
         ]
         .into_iter()
         .find(|a| a.as_str() == token)
@@ -1371,6 +1381,8 @@ impl Server {
             Action::BlobJson => self.api_blob(repo, params),
             Action::LogJson => self.api_log(repo, params),
             Action::CommitJson => self.api_commit(repo, params),
+            Action::BlameJson => self.api_blame(repo, params),
+            Action::ReleasesJson => self.api_releases(repo),
         }
     }
 

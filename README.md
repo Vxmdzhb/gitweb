@@ -15,6 +15,8 @@ it itself (the AstrX site's git module uses it):
     /<repo>/blob.json?ref=&path=     one file as text (or binary: true)
     /<repo>/log.json?ref=&page=      a page of the log
     /<repo>/commit.json?id=          one commit with its diff
+    /<repo>/blame.json?ref=&path=    who last changed each line, with the commit and its time
+    /<repo>/releases.json            the newest tags, with the commit they point at and their notes
 
 It is read-only, takes the same validated refs and paths as the pages, and
 answers errors as `{"error": "..."}`.

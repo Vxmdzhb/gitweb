@@ -10,6 +10,8 @@
 //! | `/<repo>/blob.json?ref=&path=` | one file as text (capped), or `binary: true` |
 //! | `/<repo>/log.json?ref=&page=` | one page of the commit log |
 //! | `/<repo>/commit.json?id=` | one commit's metadata and its diff (capped) |
+//! | `/<repo>/blame.json?ref=&path=` | who last changed each line of a file, and when |
+//! | `/<repo>/releases.json` | the newest tags, with the commit and their notes |
 //!
 //! Every input goes through the same validators as the HTML views
 //! ([`SafeRef`], [`SafePath`]), so the API reaches nothing the pages can't. It
@@ -19,9 +21,9 @@
 
 use super::{page_param, param, Request, Resp, Server};
 use crate::gitcmd::{
-    branches, commit_count, commit_meta, commit_patch, default_branch, discover_repos, is_binary,
-    list_tree, log, read_blob, resolve_commit, stat_object, tags, valid_path, GitError, Repo,
-    SafePath, SafeRef,
+    blame, branches, commit_count, commit_meta, commit_patch, default_branch, discover_repos,
+    is_binary, list_tree, log, read_blob, releases, resolve_commit, stat_object, tags, valid_path,
+    GitError, Repo, SafePath, SafeRef,
 };
 
 /// The most of a file `blob.json` returns; the rest is reported as truncated.
@@ -30,6 +32,11 @@ const BLOB_TEXT_MAX: usize = 512 * 1024;
 const DIFF_TEXT_MAX: usize = 256 * 1024;
 /// The README `tree.json` includes, at most.
 const README_TEXT_MAX: usize = 64 * 1024;
+/// The most lines `blame.json` returns.
+const BLAME_LINES_MAX: usize = 5000;
+/// The most tags `releases.json` lists, and the most of each one's notes.
+const RELEASES_MAX: usize = 50;
+const NOTES_TEXT_MAX: usize = 16 * 1024;
 
 /// A JSON string literal for `s`.
 pub(crate) fn json_str(s: &str) -> String {
@@ -349,6 +356,78 @@ impl Server {
                 truncated
             ),
         ))
+    }
+
+    /// `/<repo>/blame.json?ref=&path=`.
+    pub(super) fn api_blame(
+        &self,
+        repo: &Repo,
+        params: &[(String, String)],
+    ) -> Result<Resp, GitError> {
+        let reference = self.resolve_ref(repo, params)?;
+        let path = Self::require_path(params)?;
+        if path.is_root() {
+            return Err(GitError::BadRequest("missing path".to_string()));
+        }
+        let st = stat_object(repo, &reference, &path)
+            .ok_or_else(|| GitError::NotFound("no such path".to_string()))?;
+        if st.otype != "blob" {
+            return Err(GitError::BadRequest("not a file".to_string()));
+        }
+        let head = read_blob(repo, &reference, &path, 8192)?;
+        if is_binary(&head) {
+            return Err(GitError::BadRequest("binary file".to_string()));
+        }
+        let lines = blame(repo, &reference, &path)?;
+        let truncated = lines.len() > BLAME_LINES_MAX;
+        let rows: Vec<String> = lines
+            .iter()
+            .take(BLAME_LINES_MAX)
+            .map(|l| {
+                format!(
+                    "{{\"n\":{},\"sha\":{},\"short\":{},\"author\":{},\"ts\":{},\"text\":{}}}",
+                    l.lineno,
+                    json_str(&l.sha),
+                    json_str(&l.short),
+                    json_str(&l.author),
+                    l.ts,
+                    json_str(&l.content)
+                )
+            })
+            .collect();
+        Ok(self.json(
+            200,
+            format!(
+                "{{\"ref\":{},\"path\":{},\"truncated\":{},\"lines\":[{}]}}",
+                json_str(reference.as_str()),
+                json_str(path.as_str()),
+                truncated,
+                rows.join(",")
+            ),
+        ))
+    }
+
+    /// `/<repo>/releases.json`.
+    pub(super) fn api_releases(&self, repo: &Repo) -> Result<Resp, GitError> {
+        let rows: Vec<String> = releases(repo, RELEASES_MAX)?
+            .iter()
+            .map(|r| {
+                let (notes, cut) = capped_text(r.notes.as_bytes(), NOTES_TEXT_MAX);
+                format!(
+                    "{{\"name\":{},\"annotated\":{},\"target\":{},\"ts\":{},\"author\":{},\
+                     \"subject\":{},\"notes\":{},\"notes_truncated\":{}}}",
+                    json_str(&r.name),
+                    r.annotated,
+                    json_str(&r.target),
+                    r.ts,
+                    json_str(&r.author),
+                    json_str(&r.subject),
+                    json_str(&notes),
+                    cut
+                )
+            })
+            .collect();
+        Ok(self.json(200, format!("{{\"releases\":[{}]}}", rows.join(","))))
     }
 }
 

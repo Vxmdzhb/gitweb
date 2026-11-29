@@ -2867,13 +2867,110 @@ pub fn tags(repo: &Repo) -> Result<Vec<RefRow>, GitError> {
     for_each_ref(repo, &RefPattern::tags(), RefKind::Tag)
 }
 
+/// A tag with its notes, for the release list of the JSON API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    /// The tag's short name.
+    pub name: String,
+    /// True for an annotated tag, whose notes are its message; a lightweight
+    /// tag's notes are the tagged commit's message.
+    pub annotated: bool,
+    /// The commit the tag points at (peeled), full sha.
+    pub target: String,
+    /// When it was tagged (or committed), unix seconds; 0 when unknown.
+    pub ts: i64,
+    /// The tagger, or the commit's author.
+    pub author: String,
+    /// The first line of the message.
+    pub subject: String,
+    /// The rest of the message, without a trailing signature block.
+    pub notes: String,
+}
+
+/// The `limit` newest tags with their messages.
+///
+/// # Errors
+/// [`GitError::Failed`] if git cannot be spawned or times out.
+pub fn releases(repo: &Repo, limit: usize) -> Result<Vec<Release>, GitError> {
+    let sep = FIELD_SEP.to_string();
+    let fmt = format!(
+        "--format={}%00",
+        [
+            "%(refname:short)",
+            "%(objecttype)",
+            "%(objectname)",
+            "%(*objectname)",
+            "%(creatordate:unix)",
+            "%(taggername)%(authorname)",
+            "%(contents:subject)",
+            "%(contents:body)",
+        ]
+        .join(&sep)
+    );
+    let count = format!("--count={}", limit.max(1));
+    let out = run_git(
+        &repo.path,
+        &[
+            "for-each-ref",
+            "--sort=-creatordate",
+            &count,
+            &fmt,
+            RefPattern::tags().as_str(),
+        ],
+    )?;
+    if out.code != 0 {
+        return Ok(Vec::new());
+    }
+    Ok(parse_releases(&out.stdout))
+}
+
+/// Parse [`releases`]' NUL-terminated records.
+#[must_use]
+pub fn parse_releases(out: &[u8]) -> Vec<Release> {
+    let mut rows = Vec::new();
+    for record in decode_output(out).split('\0') {
+        let record = record.trim_start_matches('\n');
+        let f: Vec<&str> = record.splitn(8, FIELD_SEP).collect();
+        if f.len() < 8 || f[0].is_empty() {
+            continue;
+        }
+        let annotated = f[1] == "tag";
+        let target = if annotated && !f[3].is_empty() {
+            f[3]
+        } else {
+            f[2]
+        };
+        let mut notes = f[7].trim_end().to_string();
+        if let Some(cut) = notes.find("-----BEGIN PGP SIGNATURE-----") {
+            notes.truncate(cut);
+        }
+        if let Some(cut) = notes.find("-----BEGIN SSH SIGNATURE-----") {
+            notes.truncate(cut);
+        }
+        rows.push(Release {
+            name: f[0].to_string(),
+            annotated,
+            target: target.to_string(),
+            ts: f[4].trim().parse().unwrap_or(0),
+            author: f[5].to_string(),
+            subject: f[6].to_string(),
+            notes: notes.trim_end().to_string(),
+        });
+    }
+    rows
+}
+
 // ---- blame ---------------------------------------------------------------- //
 
 /// One line of a blame listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameLine {
+    /// The commit sha.
+    pub sha: String,
     /// The first 8 characters of the commit sha.
     pub short: String,
+    /// The commit's author time (unix seconds), 0 when git gave none.
+    pub ts: i64,
     /// The commit's author name.
     pub author: String,
     /// The 1-based line number in the final file.
@@ -2922,6 +3019,7 @@ pub fn parse_blame(out: &[u8]) -> Vec<BlameLine> {
     let text = decode_output(out);
     let lines: Vec<&str> = text.split('\n').collect();
     let mut authors: HashMap<String, String> = HashMap::new();
+    let mut times: HashMap<String, i64> = HashMap::new();
     let mut result: Vec<BlameLine> = Vec::new();
     let mut i = 0usize;
     let n = lines.len();
@@ -2938,6 +3036,10 @@ pub fn parse_blame(out: &[u8]) -> Vec<BlameLine> {
             i += 1;
             if let Some(rest) = meta.strip_prefix("author ") {
                 author = Some(rest.to_string());
+            } else if let Some(rest) = meta.strip_prefix("author-time ") {
+                if let Ok(t) = rest.trim().parse::<i64>() {
+                    times.entry(sha.to_string()).or_insert(t);
+                }
             }
         }
         let mut content = String::new();
@@ -2949,7 +3051,9 @@ pub fn parse_blame(out: &[u8]) -> Vec<BlameLine> {
             authors.entry(sha.to_string()).or_insert(name);
         }
         result.push(BlameLine {
+            sha: sha.to_string(),
             short: sha[..8].to_string(),
+            ts: times.get(sha).copied().unwrap_or(0),
             author: authors
                 .get(sha)
                 .cloned()
@@ -3508,6 +3612,47 @@ mod tests {
     }
 
     #[test]
+    fn parse_releases_peels_annotated_tags_and_drops_signatures() {
+        let rec = |f: &[&str]| format!("{}\0", f.join("\u{1f}"));
+        let out = format!(
+            "{}\n{}\n{}",
+            rec(&[
+                "v2",
+                "tag",
+                "aaaa",
+                "cccc",
+                "200",
+                "Tagger",
+                "Two",
+                "Notes line\n\n-----BEGIN PGP SIGNATURE-----\nxyz\n-----END PGP SIGNATURE-----\n"
+            ]),
+            rec(&[
+                "light",
+                "commit",
+                "bbbb",
+                "",
+                "100",
+                "Author",
+                "Commit subject",
+                "body"
+            ]),
+            rec(&["broken", "tag"]),
+        );
+        let r = parse_releases(out.as_bytes());
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            (r[0].name.as_str(), r[0].annotated, r[0].target.as_str()),
+            ("v2", true, "cccc")
+        );
+        assert_eq!(r[0].notes, "Notes line");
+        assert_eq!(
+            (r[1].annotated, r[1].target.as_str(), r[1].ts),
+            (false, "bbbb", 100)
+        );
+        assert_eq!(r[1].notes, "body");
+    }
+
+    #[test]
     fn parse_blame_reuses_the_author_and_never_panics_on_content() {
         // Captured `git blame --porcelain` shape: the author appears once per
         // commit and is reused by every later line of the same commit.
@@ -3528,6 +3673,7 @@ mod tests {
         let lines = parse_blame(out.as_bytes());
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].short, "11111111");
+        assert_eq!(lines[0].sha, "1".repeat(40));
         assert_eq!(lines[0].author, "Alice");
         assert_eq!(lines[0].lineno, 1);
         assert_eq!(lines[0].content, "line one");
