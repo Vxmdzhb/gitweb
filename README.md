@@ -18,8 +18,28 @@ it itself (the AstrX site's git module uses it):
     /<repo>/blame.json?ref=&path=    who last changed each line, with the commit and its time
     /<repo>/releases.json            the newest tags, with the commit they point at and their notes
 
+    /search.json?q=&repos=a,b        the literal q in every repository's default branch
+
 It is read-only, takes the same validated refs and paths as the pages, and
 answers errors as `{"error": "..."}`.
+
+## The forge (optional)
+
+`--forge-secret-file` turns on writing, for a site that keeps the accounts:
+
+- **Push over HTTP.** A push carries a site username and a push token; gitweb
+  asks the site (`--forge-auth-url`) whether they may push there, and after
+  the push tells it which refs moved (`--forge-hook-url`), so it can fire
+  webhooks. `receive-pack` runs with hooks off, object checks on, a size cap
+  (`--push-max-body-mb`) and a deadline (`--push-timeout`).
+- **An admin API** for the site, `POST /_forge/create|describe|delete|mirror|fetch|info`,
+  guarded by the shared secret. It deletes only repositories it created or
+  mirrors.
+- **Pull mirrors**, fetched over http(s) only, through `--mirror-proxy` (Tor's
+  SOCKS port, say), every `--mirror-interval-minutes`. Nobody pushes to a mirror.
+
+Without the secret gitweb stays read-only and never runs `receive-pack`. Keep
+`/_forge/` off the public internet: expose only the clone and push paths.
 
 ## Build
 

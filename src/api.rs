@@ -22,8 +22,8 @@
 use super::{page_param, param, Request, Resp, Server};
 use crate::gitcmd::{
     blame, branches, commit_count, commit_meta, commit_patch, default_branch, discover_repos,
-    is_binary, list_tree, log, read_blob, releases, resolve_commit, stat_object, tags, valid_path,
-    GitError, Repo, SafePath, SafeRef,
+    is_binary, list_tree, log, read_blob, releases, resolve_commit, search_code_with, stat_object,
+    tags, valid_path, GitError, Repo, SafePath, SafeQuery, SafeRef,
 };
 
 /// The most of a file `blob.json` returns; the rest is reported as truncated.
@@ -37,6 +37,9 @@ const BLAME_LINES_MAX: usize = 5000;
 /// The most tags `releases.json` lists, and the most of each one's notes.
 const RELEASES_MAX: usize = 50;
 const NOTES_TEXT_MAX: usize = 16 * 1024;
+const SEARCH_PER_REPO: usize = 50;
+const SEARCH_TOTAL_MAX: usize = 500;
+const SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// A JSON string literal for `s`.
 pub(crate) fn json_str(s: &str) -> String {
@@ -428,6 +431,79 @@ impl Server {
             })
             .collect();
         Ok(self.json(200, format!("{{\"releases\":[{}]}}", rows.join(","))))
+    }
+
+    /// `/search.json?q=&repos=a,b&limit=` — the literal `q` in the default
+    /// branch of every repository (or of those named in `repos`), as JSON.
+    ///
+    /// At most `SEARCH_PER_REPO` matches a repository and `limit` (default
+    /// 100, at most `SEARCH_TOTAL_MAX`) in all; repositories are searched one
+    /// after another until `SEARCH_DEADLINE` has passed. `truncated` says some
+    /// cap cut the list short.
+    pub(super) fn api_search_all(&self, params: &[(String, String)]) -> Result<Resp, GitError> {
+        let q = param(params, "q");
+        let Some(query) = SafeQuery::parse(q) else {
+            return Err(GitError::BadRequest("invalid search".to_string()));
+        };
+        let wanted: Vec<&str> = param(params, "repos")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let limit = param(params, "limit")
+            .parse::<usize>()
+            .unwrap_or(100)
+            .clamp(1, SEARCH_TOTAL_MAX);
+        let started = std::time::Instant::now();
+        let mut rows: Vec<String> = Vec::new();
+        let mut truncated = false;
+        let mut searched = 0usize;
+        for repo in discover_repos(&self.config.root)? {
+            if !wanted.is_empty() && !wanted.contains(&repo.name.as_str()) {
+                continue;
+            }
+            if rows.len() >= limit || started.elapsed() > SEARCH_DEADLINE {
+                truncated = true;
+                break;
+            }
+            let Ok(branch) = default_branch(&repo) else {
+                continue;
+            };
+            let Some(reference) = SafeRef::parse(&branch) else {
+                continue;
+            };
+            searched += 1;
+            let Ok((matches, more)) = search_code_with(&repo, &reference, &query, SEARCH_PER_REPO)
+            else {
+                continue;
+            };
+            truncated |= more;
+            for m in matches {
+                if rows.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let (text, _) = capped_text(m.text.as_bytes(), 400);
+                rows.push(format!(
+                    "{{\"repo\":{},\"ref\":{},\"path\":{},\"line\":{},\"text\":{}}}",
+                    json_str(&repo.name),
+                    json_str(&branch),
+                    json_str(&m.path),
+                    m.lineno,
+                    json_str(&text)
+                ));
+            }
+        }
+        Ok(self.json(
+            200,
+            format!(
+                "{{\"query\":{},\"results\":[{}],\"searched\":{},\"truncated\":{}}}",
+                json_str(q),
+                rows.join(","),
+                searched,
+                truncated
+            ),
+        ))
     }
 }
 

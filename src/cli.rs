@@ -69,6 +69,14 @@ struct Args {
     auth_file: String,
     hash_password: Option<String>,
     quiet: bool,
+    forge_secret_file: String,
+    forge_auth_url: String,
+    forge_hook_url: String,
+    mirror_proxy: String,
+    mirror_direct: bool,
+    mirror_interval_minutes: i64,
+    push_max_body_mb: f64,
+    push_timeout: f64,
 }
 
 impl Default for Args {
@@ -96,6 +104,14 @@ impl Default for Args {
             auth_file: String::new(),
             hash_password: None,
             quiet: false,
+            forge_secret_file: String::new(),
+            forge_auth_url: String::new(),
+            forge_hook_url: String::new(),
+            mirror_proxy: String::new(),
+            mirror_direct: false,
+            mirror_interval_minutes: 60,
+            push_max_body_mb: 100.0,
+            push_timeout: 300.0,
         }
     }
 }
@@ -385,6 +401,39 @@ fn parse_args(argv: &[String]) -> Result<Args, CliError> {
                 a.hash_password = Some(need(&toks, i, "--hash-password")?.to_string());
             }
             "-q" | "--quiet" => a.quiet = true,
+            "--forge-secret-file" => {
+                i += 1;
+                a.forge_secret_file = need(&toks, i, "--forge-secret-file")?.to_string();
+            }
+            "--forge-auth-url" => {
+                i += 1;
+                a.forge_auth_url = need(&toks, i, "--forge-auth-url")?.to_string();
+            }
+            "--forge-hook-url" => {
+                i += 1;
+                a.forge_hook_url = need(&toks, i, "--forge-hook-url")?.to_string();
+            }
+            "--mirror-proxy" => {
+                i += 1;
+                a.mirror_proxy = need(&toks, i, "--mirror-proxy")?.to_string();
+            }
+            "--mirror-direct" => a.mirror_direct = true,
+            "--mirror-interval-minutes" => {
+                i += 1;
+                a.mirror_interval_minutes = parse_i64(
+                    need(&toks, i, "--mirror-interval-minutes")?,
+                    "--mirror-interval-minutes",
+                )?;
+            }
+            "--push-max-body-mb" => {
+                i += 1;
+                a.push_max_body_mb =
+                    parse_f64(need(&toks, i, "--push-max-body-mb")?, "--push-max-body-mb")?;
+            }
+            "--push-timeout" => {
+                i += 1;
+                a.push_timeout = parse_f64(need(&toks, i, "--push-timeout")?, "--push-timeout")?;
+            }
             s if s.starts_with('-') && s != "-" => {
                 return Err(CliError::Usage(format!(
                     "error: unrecognized option {s} (try `{PROG} --help`)"
@@ -451,6 +500,14 @@ fn config_from_args(args: &Args) -> Result<Config, String> {
         clone_base_url: args.clone_base_url.clone(),
         auth: args.auth.clone(),
         auth_file: args.auth_file.clone(),
+        forge_secret_file: args.forge_secret_file.clone(),
+        forge_auth_url: args.forge_auth_url.clone(),
+        forge_hook_url: args.forge_hook_url.clone(),
+        mirror_proxy: args.mirror_proxy.clone(),
+        mirror_direct: args.mirror_direct,
+        mirror_interval_minutes: u64::try_from(args.mirror_interval_minutes.max(0)).unwrap_or(0),
+        push_max_body_bytes: usize::try_from(mib(args.push_max_body_mb)).unwrap_or(usize::MAX),
+        push_timeout: args.push_timeout.max(1.0),
         ..Config::default()
     })
 }
@@ -483,8 +540,8 @@ options:
                              Patches page. Default: none (the page shows an empty state).
   --highlight                Accepted for CLI parity; a no-op (syntax highlighting is not
                              ported, so the escaped-plaintext fallback is always used).
-  --enable-clone             Serve read-only 'git clone'/'git fetch' over HTTP (Git Smart HTTP,
-  --no-enable-clone          upload-pack only; push is never served). Default: enabled.
+  --enable-clone             Serve 'git clone'/'git fetch' over HTTP (Git Smart HTTP; push only
+  --no-enable-clone          with the forge on). Default: enabled.
   --clone-timeout SECONDS    Wall-clock timeout for one upload-pack call (default: 120).
   --clone-max-body-mb MB     Max size (MiB) of a clone/fetch POST body, after gzip inflation
                              (default: 25).
@@ -500,6 +557,18 @@ options:
                              (keeps it out of the process table).
   --hash-password USER       Prompt for a password, print 'USER:sha256$salt$hex' and exit
                              (does not start the server).
+  --forge-secret-file PATH   Turn the forge on: pushes over HTTP for accounts the site allows,
+                             the site's admin API (POST /_forge/...), pull mirrors. The file's
+                             first non-comment line is the secret shared with the site (16+
+                             characters). Default: off (read-only).
+  --forge-auth-url URL       Where to ask the site whether a push is allowed (http://).
+  --forge-hook-url URL       Where to tell the site which refs a push moved (http://).
+  --mirror-proxy URL         Proxy mirrors fetch through, e.g. socks5h://127.0.0.1:9050.
+  --mirror-direct            Let mirrors fetch without a proxy (development only).
+  --mirror-interval-minutes N  Minutes between two refreshes of every mirror; 0 = only when
+                             the site asks (default: 60).
+  --push-max-body-mb MB      Max size (MiB) of one push (default: 100).
+  --push-timeout SECONDS     Wall-clock timeout for one push (default: 300).
   -q, --quiet                Suppress request logging.
   --log-format FMT           Log as 'text' (default, human) or 'json' (one object per line).
   --version                  Print the version and exit.
@@ -748,10 +817,62 @@ mod tests {
             "--auth-file",
             "--hash-password",
             "--quiet",
+            "--forge-secret-file",
+            "--forge-auth-url",
+            "--forge-hook-url",
+            "--mirror-proxy",
+            "--mirror-direct",
+            "--mirror-interval-minutes",
+            "--push-max-body-mb",
+            "--push-timeout",
             "--version",
             "--help",
         ] {
             assert!(text.contains(flag), "help omits {flag}");
         }
+    }
+
+    #[test]
+    fn the_forge_flags_reach_the_config() {
+        let a = parse(&[
+            "--root",
+            "/r",
+            "--forge-secret-file",
+            "/s",
+            "--forge-auth-url",
+            "http://127.0.0.1:8080/git-auth",
+            "--forge-hook-url=http://127.0.0.1:8080/git-hook",
+            "--mirror-proxy",
+            "socks5h://127.0.0.1:9050",
+            "--mirror-interval-minutes",
+            "30",
+            "--push-max-body-mb",
+            "2",
+            "--push-timeout",
+            "60",
+        ]);
+        let cfg = config_from_args(&a).unwrap();
+        assert_eq!(cfg.forge_secret_file, "/s");
+        assert_eq!(cfg.forge_auth_url, "http://127.0.0.1:8080/git-auth");
+        assert_eq!(cfg.forge_hook_url, "http://127.0.0.1:8080/git-hook");
+        assert_eq!(cfg.mirror_proxy, "socks5h://127.0.0.1:9050");
+        assert!(!cfg.mirror_direct);
+        assert_eq!(cfg.mirror_interval_minutes, 30);
+        assert_eq!(cfg.push_max_body_bytes, 2 * 1024 * 1024);
+        assert!((cfg.push_timeout - 60.0).abs() < f64::EPSILON);
+        let d = config_from_args(&parse(&[
+            "--root",
+            "/r",
+            "--mirror-direct",
+            "--mirror-interval-minutes",
+            "-5",
+        ]))
+        .unwrap();
+        assert!(d.mirror_direct);
+        assert_eq!(d.mirror_interval_minutes, 0);
+        assert!(
+            d.forge_secret_file.is_empty(),
+            "the forge is off by default"
+        );
     }
 }

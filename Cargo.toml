@@ -8,7 +8,7 @@ repository = "https://github.com/Vxmdzhb/gitweb"
 # Not published to crates.io: the suite's crates depend on each other
 # through their git repositories, and this also stops a stray `cargo publish`.
 publish = false
-description = "Read-only no-JS git web frontend: argv-only (never shell) git plumbing, repo/log/diff/tree/blob/refs views, releases, and a patch/mail archive."
+description = "No-JS git web frontend: argv-only (never shell) git plumbing, repo/log/diff/tree/blob/refs views, releases, a patch/mail archive, and an optional forge (push for a site's accounts, pull mirrors)."
 
 [dependencies]
 # First-party shared library (hashing, INFLATE, urlparse). Not a third-party

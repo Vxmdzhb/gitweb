@@ -57,9 +57,11 @@ use crate::mailarchive;
 
 #[path = "api.rs"]
 mod api;
+use crate::forge::{self, Forge, ForgeConfig};
 use crate::markup::{parse_patch, render_markdown, render_readme};
 use crate::metrics::registry;
 use crate::views::{self, BlobView, Ctx, HistoryView, Readme, RefChoices, SearchView, TreeView};
+pub(crate) use api::json_str as json_str_pub;
 use crawlcore::hash::{sha256, to_hex};
 use crawlcore::inflate::{inflate_gzip, inflate_zlib};
 use crawlcore::urlparse::{parse_qsl, quote, unquote, urlsplit};
@@ -229,6 +231,23 @@ pub struct Config {
     pub auth: String,
     /// Path to a file whose first non-comment line is the auth spec.
     pub auth_file: String,
+    /// Path to a file whose first non-comment line is the forge secret; set,
+    /// it turns the forge on (pushes, the admin API, mirrors: see `forge`).
+    pub forge_secret_file: String,
+    /// Where gitweb asks the site whether a push is allowed.
+    pub forge_auth_url: String,
+    /// Where gitweb tells the site about a push ('' = nowhere).
+    pub forge_hook_url: String,
+    /// The proxy mirrors fetch through, e.g. `socks5h://127.0.0.1:9050`.
+    pub mirror_proxy: String,
+    /// Let mirrors fetch without a proxy (development only).
+    pub mirror_direct: bool,
+    /// Minutes between two refreshes of every mirror (0 = only on request).
+    pub mirror_interval_minutes: u64,
+    /// Push body cap (after inflation), in bytes.
+    pub push_max_body_bytes: usize,
+    /// Wall-clock budget for one push, in seconds.
+    pub push_timeout: f64,
 }
 
 impl Default for Config {
@@ -257,6 +276,14 @@ impl Default for Config {
             clone_base_url: String::new(),
             auth: String::new(),
             auth_file: String::new(),
+            forge_secret_file: String::new(),
+            forge_auth_url: String::new(),
+            forge_hook_url: String::new(),
+            mirror_proxy: String::new(),
+            mirror_direct: false,
+            mirror_interval_minutes: 60,
+            push_max_body_bytes: 100 * 1024 * 1024,
+            push_timeout: 300.0,
         }
     }
 }
@@ -451,6 +478,13 @@ pub enum Route {
     OpensearchSite,
     /// `/repos.json` — the repository list as JSON.
     ReposJson,
+    /// `/search.json?q=` — code search across repositories, as JSON.
+    SearchJson,
+    /// `POST /_forge/<op>` — the forge's admin API (see `forge`).
+    ForgeApi {
+        /// The operation.
+        op: String,
+    },
     /// `/<repo>/` — the summary page.
     Summary {
         /// The URL repository id (still unvalidated).
@@ -519,6 +553,11 @@ impl Route {
             if segments.len() != 2 {
                 return Route::PostNotFound;
             }
+            if segments[0] == "_forge" {
+                return Route::ForgeApi {
+                    op: segments[1].clone(),
+                };
+            }
             return match segments[1].as_str() {
                 "git-receive-pack" => Route::ReceivePack {
                     repo: segments[0].clone(),
@@ -536,6 +575,7 @@ impl Route {
                 "metrics" => return Route::Metrics,
                 "opensearch.xml" => return Route::OpensearchSite,
                 "repos.json" => return Route::ReposJson,
+                "search.json" => return Route::SearchJson,
                 _ => {}
             }
         }
@@ -558,7 +598,7 @@ impl Route {
     #[must_use]
     pub fn is_json(&self) -> bool {
         match self {
-            Route::ReposJson => true,
+            Route::ReposJson | Route::SearchJson | Route::ForgeApi { .. } => true,
             Route::Action { action, .. } => action.is_json(),
             _ => false,
         }
@@ -574,6 +614,8 @@ impl Route {
             Route::Metrics => "metrics",
             Route::OpensearchSite => "opensearch-site",
             Route::ReposJson => "repos.json",
+            Route::SearchJson => "search.json",
+            Route::ForgeApi { .. } => "forge",
             Route::Summary { .. } => "summary",
             Route::InfoRefs { .. } => "info-refs",
             Route::Action { action, .. } => action.as_str(),
@@ -882,6 +924,8 @@ pub struct Request<'a> {
     pub git_protocol: Option<&'a str>,
     /// `Content-Encoding` of the request body.
     pub content_encoding: Option<&'a str>,
+    /// `X-Forge-Secret`, for the forge's admin API.
+    pub forge_secret: Option<&'a str>,
     /// The request body as read off the wire.
     pub body: &'a [u8],
 }
@@ -900,6 +944,7 @@ impl<'a> Request<'a> {
             if_none_match: None,
             git_protocol: None,
             content_encoding: None,
+            forge_secret: None,
             body: &[],
         }
     }
@@ -964,6 +1009,7 @@ pub struct Routed {
 pub struct Server {
     config: Config,
     credential: Option<Credential>,
+    forge: Option<Forge>,
 }
 
 impl std::fmt::Debug for Server {
@@ -974,6 +1020,7 @@ impl std::fmt::Debug for Server {
             .field("root", &self.config.root)
             .field("url_prefix", &self.config.url_prefix)
             .field("access_control", &self.credential.is_some())
+            .field("forge", &self.forge.is_some())
             .finish()
     }
 }
@@ -1024,7 +1071,61 @@ impl Server {
                     .to_string(),
             );
         }
-        Ok(Server { config, credential })
+        let forge = if config.forge_secret_file.trim().is_empty() {
+            None
+        } else {
+            let text = std::fs::read_to_string(&config.forge_secret_file).map_err(|e| {
+                format!(
+                    "cannot read --forge-secret-file {}: {e}",
+                    config.forge_secret_file
+                )
+            })?;
+            let secret = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .unwrap_or("")
+                .to_string();
+            let forge = Forge::new(ForgeConfig {
+                secret,
+                auth_url: config.forge_auth_url.clone(),
+                hook_url: config.forge_hook_url.clone(),
+                mirror_proxy: config.mirror_proxy.clone(),
+                mirror_direct: config.mirror_direct,
+            })
+            .ok_or_else(|| {
+                "the forge secret must be at least 16 characters; refusing to start".to_string()
+            })?;
+            Some(forge)
+        };
+        Ok(Server {
+            config,
+            credential,
+            forge,
+        })
+    }
+
+    /// The forge, when `--forge-secret-file` turned it on.
+    #[must_use]
+    pub fn forge(&self) -> Option<&Forge> {
+        self.forge.as_ref()
+    }
+
+    /// For a push to the repository `route` names: the account the site
+    /// allows, or `None` (also for every other route, for a mirror, and when
+    /// the forge is off).
+    #[must_use]
+    pub fn push_account(&self, route: &Route, authorization: Option<&str>) -> Option<String> {
+        let forge = self.forge.as_ref()?;
+        let repo = match route {
+            Route::ReceivePack { repo } | Route::InfoRefs { repo } => repo,
+            _ => return None,
+        };
+        let resolved = resolve_repo(&self.config.root, repo).ok()?;
+        if forge::is_mirror(resolved.path.as_path()) {
+            return None;
+        }
+        forge.authorize(&resolved.name, authorization)
     }
 
     /// The configuration being served (root canonicalised, prefix normalised).
@@ -1114,6 +1215,12 @@ impl Server {
     // ------------------------------------------------------------------ //
 
     /// 401 with a Basic challenge (covers browse *and* git clients).
+    /// The `401` a push without allowed credentials gets.
+    #[must_use]
+    pub fn unauthorized_pub(&self) -> Resp {
+        self.unauthorized()
+    }
+
     fn unauthorized(&self) -> Resp {
         let body = b"401 Unauthorized\n".to_vec();
         let mut headers = vec![(
@@ -1286,16 +1393,31 @@ impl Server {
             )),
             Route::Home => self.handle_repo_list(req, &params),
             Route::ReposJson => self.api_repos(),
-            Route::ReceivePack { .. } => {
+            Route::ReceivePack { repo } => {
                 // With clone serving disabled every RPC endpoint simply 404s, as
                 // if it never existed; browsing is unaffected.
                 if !self.config.enable_clone {
                     return Err(GitError::NotFound("not found".to_string()));
                 }
-                // Push is categorically refused, before any repository work —
-                // this server is read-only and receive-pack is never run.
                 *action = "receive-pack";
-                Ok(self.git_forbidden())
+                // Without the forge, push is categorically refused, before any
+                // repository work, and receive-pack is never run.
+                if self.forge.is_none() {
+                    return Ok(self.git_forbidden());
+                }
+                let Some(user) = self.push_account(route, req.authorization) else {
+                    return Ok(self.unauthorized());
+                };
+                let repo = resolve_repo(&self.config.root, repo)?;
+                self.handle_receive_pack(req, &repo, &user)
+            }
+            Route::ForgeApi { op } => {
+                *action = "forge";
+                self.handle_forge_api(req, op)
+            }
+            Route::SearchJson => {
+                *action = "search.json";
+                self.api_search_all(&params)
             }
             Route::UploadPack { repo } => {
                 if !self.config.enable_clone {
@@ -2356,8 +2478,29 @@ impl Server {
             return Err(GitError::NotFound("not found".to_string()));
         }
         match param(params, "service") {
-            // Advertise for push → refused (this server is read-only).
-            "git-receive-pack" => return Ok(self.git_forbidden()),
+            // Advertise for push: refused without the forge; with it, only to
+            // an account the site allows.
+            "git-receive-pack" => {
+                if self.forge.is_none() {
+                    return Ok(self.git_forbidden());
+                }
+                let route = Route::InfoRefs {
+                    repo: repo.name.clone(),
+                };
+                if self.push_account(&route, req.authorization).is_none() {
+                    return Ok(self.unauthorized());
+                }
+                let adv = forge::receive_pack_advertise(
+                    repo.path.as_path(),
+                    Duration::from_secs_f64(self.config.push_timeout.clamp(1.0, 3600.0)),
+                )?;
+                let mut body = pkt_line(b"# service=git-receive-pack\n");
+                body.extend_from_slice(PKT_FLUSH);
+                body.extend_from_slice(&adv);
+                let mut headers = git_headers("application/x-git-receive-pack-advertisement");
+                push(&mut headers, "Content-Length", body.len().to_string());
+                return Ok(Resp::new(200, headers, body));
+            }
             // No service (the dumb protocol) or an unknown one: unsupported.
             "git-upload-pack" => {}
             _ => return Err(GitError::NotFound("not found".to_string())),
@@ -2403,6 +2546,80 @@ impl Server {
         })
     }
 
+    /// `POST /<repo>/git-receive-pack` for an account the site allowed: run
+    /// the push, then tell the site which refs moved.
+    fn handle_receive_pack(
+        &self,
+        req: &Request<'_>,
+        repo: &Repo,
+        user: &str,
+    ) -> Result<Resp, GitError> {
+        let payload = self.decode_body_capped(req, self.config.push_max_body_bytes)?;
+        let asked = forge::parse_commands(&payload);
+        let before = forge::ref_values(repo.path.as_path());
+        let out = forge::receive_pack(
+            repo.path.as_path(),
+            payload,
+            Duration::from_secs_f64(self.config.push_timeout.clamp(1.0, 3600.0)),
+        )?;
+        if let Some(forge) = &self.forge {
+            let after = forge::ref_values(repo.path.as_path());
+            let moved = forge::moved_refs(&asked, &before, &after);
+            forge.notify(&repo.name, user, &moved);
+        }
+        let mut headers = git_headers("application/x-git-receive-pack-result");
+        push(&mut headers, "Content-Length", out.len().to_string());
+        let mut resp = Resp::new(200, headers, out);
+        resp.close = true;
+        Ok(resp)
+    }
+
+    /// `POST /_forge/<op>`: the site manages repositories (see `forge`).
+    fn handle_forge_api(&self, req: &Request<'_>, op: &str) -> Result<Resp, GitError> {
+        let Some(forge) = &self.forge else {
+            return Err(GitError::NotFound("not found".to_string()));
+        };
+        if !forge.secret_ok(req.forge_secret) {
+            return Ok(self.json(403, "{\"error\":\"forbidden\"}".to_string()));
+        }
+        let body = String::from_utf8_lossy(req.body).into_owned();
+        let form = parse_qsl(&body, true);
+        let field = |k: &str| param(&form, k).to_string();
+        let root = &self.config.root;
+        let name = field("name");
+        match op {
+            "create" => forge::create(root, &name, &field("description"))?,
+            "describe" => forge::describe(root, &name, &field("description"))?,
+            "delete" => forge::delete(root, &name)?,
+            "mirror" => forge::mirror(
+                root,
+                &name,
+                &field("url"),
+                &field("description"),
+                forge.config(),
+            )?,
+            "fetch" => forge::fetch_now(root, &name, forge.config())?,
+            "info" => {
+                let repo = resolve_repo(root, &name)?;
+                let (url, status) = forge::mirror_info(repo.path.as_path()).unwrap_or_default();
+                return Ok(self.json(
+                    200,
+                    format!(
+                        "{{\"name\":{},\"mirror_url\":{},\"mirror_status\":{}}}",
+                        json_str_pub(&repo.name),
+                        json_str_pub(&url),
+                        json_str_pub(&status)
+                    ),
+                ));
+            }
+            _ => return Err(GitError::NotFound("unknown forge operation".to_string())),
+        }
+        Ok(self.json(
+            200,
+            format!("{{\"ok\":true,\"name\":{}}}", json_str_pub(&name)),
+        ))
+    }
+
     /// Inflate a (possibly gzip/deflate-coded) `upload-pack` request body under
     /// the configured cap.
     ///
@@ -2414,7 +2631,14 @@ impl Server {
     /// # Errors
     /// [`GitError::BadRequest`] for an over-large or malformed body.
     pub fn decode_git_body(&self, req: &Request<'_>) -> Result<Vec<u8>, GitError> {
-        let cap = self.config.clone_max_body_bytes;
+        self.decode_body_capped(req, self.config.clone_max_body_bytes)
+    }
+
+    /// [`Server::decode_git_body`] under the cap `cap`.
+    ///
+    /// # Errors
+    /// [`GitError::BadRequest`] for an over-large or malformed body.
+    pub fn decode_body_capped(&self, req: &Request<'_>, cap: usize) -> Result<Vec<u8>, GitError> {
         if req.body.len() > cap {
             return Err(GitError::BadRequest("request body too large".to_string()));
         }
@@ -2558,6 +2782,7 @@ mod net_impl {
         host: Option<String>,
         forwarded_proto: Option<String>,
         authorization: Option<String>,
+        forge_secret: Option<String>,
         accept_encoding: Option<String>,
         if_none_match: Option<String>,
         git_protocol: Option<String>,
@@ -2580,6 +2805,7 @@ mod net_impl {
                 if_none_match: self.if_none_match.as_deref(),
                 git_protocol: self.git_protocol.as_deref(),
                 content_encoding: self.content_encoding.as_deref(),
+                forge_secret: self.forge_secret.as_deref(),
                 body: &self.body,
             }
         }
@@ -2763,6 +2989,7 @@ mod net_impl {
                 "host" => owned.host = Some(value),
                 "x-forwarded-proto" => owned.forwarded_proto = Some(value),
                 "authorization" => owned.authorization = Some(value),
+                "x-forge-secret" => owned.forge_secret = Some(value),
                 "accept-encoding" => owned.accept_encoding = Some(value),
                 "if-none-match" => owned.if_none_match = Some(value),
                 "git-protocol" => owned.git_protocol = Some(value),
@@ -2865,7 +3092,30 @@ mod net_impl {
             let mut body_error = None;
             if is_post {
                 let route = Route::of("POST", &owned.target, &server.config.url_prefix);
-                if matches!(route, Route::UploadPack { .. }) && server.config.enable_clone {
+                let is_push = matches!(route, Route::ReceivePack { .. })
+                    && server.config.enable_clone
+                    && server.forge().is_some();
+                if is_push {
+                    // Ask the site before reading a push body of up to
+                    // `push_max_body_bytes`: a stranger's pack is never read.
+                    let srv = Arc::clone(server);
+                    let auth = owned.authorization.clone();
+                    let r = route.clone();
+                    let allowed = tokio::task::spawn_blocking(move || {
+                        srv.push_account(&r, auth.as_deref()).is_some()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !allowed {
+                        let _ =
+                            write_resp(&mut conn.sock, server.unauthorized_pub(), head_only).await;
+                        conn.drain_refused().await;
+                        return;
+                    }
+                }
+                if (matches!(route, Route::UploadPack { .. }) || is_push)
+                    && server.config.enable_clone
+                {
                     match Arc::clone(clone_slots).try_acquire_owned() {
                         Ok(p) => permit = Some(p),
                         Err(_) => {
@@ -2876,7 +3126,12 @@ mod net_impl {
                         }
                     }
                 }
-                match read_body(&mut conn, &owned, server.config.clone_max_body_bytes).await {
+                let cap = if is_push {
+                    server.config.push_max_body_bytes
+                } else {
+                    server.config.clone_max_body_bytes
+                };
+                match read_body(&mut conn, &owned, cap).await {
                     Ok(body) => owned.body = body,
                     Err(e) => body_error = Some(e),
                 }
@@ -3014,6 +3269,21 @@ mod net_impl {
                 bound.ip(),
                 bound.port()
             );
+        }
+        if let Some(forge) = server.forge() {
+            let cfg = forge.config();
+            let minutes = server.config.mirror_interval_minutes;
+            if minutes > 0 && (!cfg.mirror_proxy.is_empty() || cfg.mirror_direct) {
+                let root = server.config.root.clone();
+                let proxy = cfg.mirror_proxy.clone();
+                std::thread::spawn(move || {
+                    crate::forge::refresh_mirrors_forever(
+                        &root,
+                        &proxy,
+                        Duration::from_secs(minutes * 60),
+                    );
+                });
+            }
         }
         serve(listener, Arc::new(server)).await
     }

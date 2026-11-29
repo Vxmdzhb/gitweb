@@ -488,7 +488,7 @@ pub fn object_spec(reference: &SafeRef, path: &SafePath) -> String {
 /// helper** (`GIT_ASKPASS`, `core.askPass`, `SSH_ASKPASS`) or a configured
 /// **credential helper** if the environment provides one, which on a desktop
 /// pops a GUI dialog. All three doors are shut here.
-fn harden_env(cmd: &mut Command, extra: Option<(&str, &str)>) {
+pub(crate) fn harden_env(cmd: &mut Command, extra: Option<(&str, &str)>) {
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_CONFIG_GLOBAL", DEVNULL);
     cmd.env("GIT_CONFIG_SYSTEM", DEVNULL);
@@ -509,14 +509,14 @@ fn harden_env(cmd: &mut Command, extra: Option<(&str, &str)>) {
 
 /// Make the child lead its own process group, so teardown can reap the subtree.
 #[cfg(unix)]
-fn own_process_group(cmd: &mut Command) {
+pub(crate) fn own_process_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 
 /// No process groups on this platform; teardown kills the direct child only.
 #[cfg(not(unix))]
-fn own_process_group(_cmd: &mut Command) {}
+pub(crate) fn own_process_group(_cmd: &mut Command) {}
 
 /// The `(returncode, stdout, stderr)` triple of one git invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -669,12 +669,12 @@ where
 }
 
 /// The result of draining a child under a cap and a deadline.
-struct Capture {
-    out: Vec<u8>,
-    err: Vec<u8>,
-    capped: bool,
-    timed_out: bool,
-    code: i32,
+pub(crate) struct Capture {
+    pub(crate) out: Vec<u8>,
+    pub(crate) err: Vec<u8>,
+    pub(crate) capped: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) code: i32,
 }
 
 /// Drain `child` without ever buffering more than `max_bytes` of stdout.
@@ -683,7 +683,7 @@ struct Capture {
 /// `timeout`. The instant stdout reaches `max_bytes` the child is killed, so a
 /// command that would emit gigabytes (e.g. `cat-file -p` on a huge blob) can
 /// never stream more than the cap into memory.
-fn capture_capped(child: &mut Child, max_bytes: usize, timeout: Duration) -> Capture {
+pub(crate) fn capture_capped(child: &mut Child, max_bytes: usize, timeout: Duration) -> Capture {
     let (tx, rx) = mpsc::sync_channel::<Chunk>(1);
     if let Some(stream) = child.stdout.take() {
         spawn_pump(stream, tx.clone(), READ_CHUNK, Chunk::Out);
@@ -750,7 +750,7 @@ fn capture_capped(child: &mut Child, max_bytes: usize, timeout: Duration) -> Cap
 }
 
 /// Spawn `cmd`, turning an exec failure into [`GitError::Failed`].
-fn spawn(mut cmd: Command) -> Result<Child, GitError> {
+pub(crate) fn spawn(mut cmd: Command) -> Result<Child, GitError> {
     cmd.spawn()
         .map_err(|e| GitError::Failed(format!("cannot run {GIT}: {e}")))
 }
@@ -3107,7 +3107,8 @@ pub fn blame(
 //         objects reachable from an advertised ref, never an arbitrary
 //         unreferenced object it happens to know the sha of.
 //
-// `receive-pack` (push) is never constructed here.
+// `receive-pack` (push) is never constructed here: it lives in `forge`,
+// which only runs it for a push the site has authorised.
 
 /// `-c` hardening shared by every `upload-pack` invocation.
 const UPLOAD_PACK_CONFIG: &[&str] = &[

@@ -145,7 +145,7 @@ pub fn parse_auth_spec(spec: &str) -> Result<Option<Credential>, AuthSpecError> 
 /// group that is not brought up to a full quad by padding. Trailing `=` on an
 /// already-complete quad is ignored, exactly as CPython's non-strict decoder
 /// does (`b64decode("QUJD=", validate=True) == b"ABC"`).
-fn b64decode_validate(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64decode_validate(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let data_len = b.iter().take_while(|c| **c != b'=').count();
     let pads = b.len() - data_len;
@@ -181,6 +181,21 @@ fn b64decode_validate(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// The `(user, password)` an `Authorization: Basic …` header carries, or
+/// `None` for anything else (another scheme, bad base64, no colon).
+#[must_use]
+pub fn basic_credentials(header: Option<&str>) -> Option<(String, String)> {
+    let header = header.filter(|h| !h.is_empty())?;
+    let parts = split_whitespace_maxsplit(header, 1);
+    if parts.len() != 2 || parts[0].to_lowercase() != "basic" {
+        return None;
+    }
+    let raw = b64decode_validate(strip(parts[1]))?;
+    let decoded = String::from_utf8(raw).ok()?;
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
 }
 
 /// True if an `Authorization: Basic …` header matches `cred`.

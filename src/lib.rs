@@ -47,6 +47,7 @@
 #![warn(missing_docs)]
 
 pub mod auth;
+pub mod forge;
 pub mod gitcmd;
 pub mod mailarchive;
 pub mod markup;
