@@ -52,6 +52,7 @@ pub mod gitcmd;
 pub mod mailarchive;
 pub mod markup;
 pub mod metrics;
+pub mod patches;
 pub mod server;
 pub mod views;
 

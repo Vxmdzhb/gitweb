@@ -29,6 +29,8 @@
 //! * `mirror`   `name`, `url`, `description`: a pull mirror of `url`, fetched
 //!   now and then every `--mirror-interval-minutes`
 //! * `fetch`    `name`: fetch a mirror now
+//! * `patchfetch`, `patchstate`, `patchcommits`, `patchdiff`, `patchmerge`:
+//!   patches proposed to a repository, see [`crate::patches`]
 //!
 //! Each answers JSON. The site is the only caller: nginx exposes nothing but
 //! the clone and push endpoints, and the secret guards the rest.
@@ -511,7 +513,7 @@ pub fn delete(root: &Path, name: &str) -> Result<(), GitError> {
 }
 
 /// The directory of a repository the forge manages.
-fn managed(root: &Path, name: &str) -> Result<PathBuf, GitError> {
+pub(crate) fn managed(root: &Path, name: &str) -> Result<PathBuf, GitError> {
     let dir = repo_dir(root, name)?;
     let real = std::fs::canonicalize(&dir)
         .map_err(|_| GitError::NotFound("no such repository".to_string()))?;

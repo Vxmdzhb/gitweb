@@ -2599,6 +2599,9 @@ impl Server {
                 forge.config(),
             )?,
             "fetch" => forge::fetch_now(root, &name, forge.config())?,
+            "patchfetch" | "patchstate" | "patchcommits" | "patchdiff" | "patchmerge" => {
+                return self.handle_patch_op(op, &form, forge.config());
+            }
             "info" => {
                 let repo = resolve_repo(root, &name)?;
                 let (url, status) = forge::mirror_info(repo.path.as_path()).unwrap_or_default();
@@ -2618,6 +2621,102 @@ impl Server {
             200,
             format!("{{\"ok\":true,\"name\":{}}}", json_str_pub(&name)),
         ))
+    }
+
+    /// The patch operations of the forge's admin API (see [`crate::patches`]).
+    fn handle_patch_op(
+        &self,
+        op: &str,
+        form: &[(String, String)],
+        config: &forge::ForgeConfig,
+    ) -> Result<Resp, GitError> {
+        use crate::patches::{self, Method, Signature, Source};
+        let field = |k: &str| param(form, k).to_string();
+        let num = |k: &str| field(k).parse::<u32>().unwrap_or(0);
+        let root = &self.config.root;
+        let name = field("name");
+        let (number, revision, target) = (num("number"), num("revision"), field("target"));
+        let body = match op {
+            "patchfetch" => {
+                let source = if field("url").is_empty() {
+                    Source::Local {
+                        repo: field("from"),
+                        branch: field("branch"),
+                    }
+                } else {
+                    Source::Url {
+                        url: field("url"),
+                        branch: field("branch"),
+                    }
+                };
+                let head = patches::fetch(root, &name, number, revision, &source, config)?;
+                format!("{{\"ok\":true,\"head\":{}}}", json_str_pub(&head))
+            }
+            "patchstate" => {
+                let st = patches::state(root, &name, number, revision, &target)?;
+                let conflicts: Vec<String> = st.conflicts.iter().map(|c| json_str_pub(c)).collect();
+                format!(
+                    "{{\"head\":{},\"target\":{},\"merge_base\":{},\"ahead\":{},\"behind\":{},\"mergeable\":{},\"conflicts\":[{}]}}",
+                    json_str_pub(&st.head),
+                    json_str_pub(&st.target),
+                    json_str_pub(&st.merge_base),
+                    st.ahead,
+                    st.behind,
+                    st.mergeable.map_or("null".to_string(), |m| m.to_string()),
+                    conflicts.join(",")
+                )
+            }
+            "patchcommits" => {
+                let rows: Vec<String> = patches::commits(root, &name, number, revision, &target)?
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{{\"sha\":{},\"short\":{},\"author\":{},\"ts\":{},\"subject\":{}}}",
+                            json_str_pub(&c.sha),
+                            json_str_pub(&c.short),
+                            json_str_pub(&c.author),
+                            c.ts,
+                            json_str_pub(&c.subject)
+                        )
+                    })
+                    .collect();
+                format!("{{\"commits\":[{}]}}", rows.join(","))
+            }
+            "patchdiff" => {
+                let since = Some(num("since")).filter(|&k| k > 0);
+                let (text, truncated) =
+                    patches::diff(root, &name, number, revision, &target, since)?;
+                format!(
+                    "{{\"diff\":{},\"truncated\":{truncated}}}",
+                    json_str_pub(&text)
+                )
+            }
+            _ => {
+                let method = if field("method") == "ff" {
+                    Method::FastForward
+                } else {
+                    Method::Merge
+                };
+                let who = Signature {
+                    name: field("author_name"),
+                    email: field("author_email"),
+                    message: field("message"),
+                };
+                let new = patches::merge(
+                    root,
+                    &name,
+                    number,
+                    revision,
+                    &target,
+                    &field("expected_head"),
+                    &field("expected_target"),
+                    method,
+                    &who,
+                )?;
+                format!("{{\"ok\":true,\"commit\":{}}}", json_str_pub(&new))
+            }
+        };
+        Ok(self.json(200, body))
     }
 
     /// Inflate a (possibly gzip/deflate-coded) `upload-pack` request body under

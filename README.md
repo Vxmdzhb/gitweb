@@ -37,6 +37,15 @@ answers errors as `{"error": "..."}`.
   mirrors.
 - **Pull mirrors**, fetched over http(s) only, through `--mirror-proxy` (Tor's
   SOCKS port, say), every `--mirror-interval-minutes`. Nobody pushes to a mirror.
+- **Patches**: a branch of another repository on the server (or of an http(s)
+  address, through the mirror proxy) proposed to one of the forge's
+  repositories. Each update is fetched as a new revision,
+  `refs/patches/<n>/<revision>`, so earlier ones stay readable. The site asks
+  where a revision stands (ahead, behind, conflicting files), its commits, its
+  diff against the target or against an earlier revision, and merges it
+  (`/_forge/patchfetch|patchstate|patchcommits|patchdiff|patchmerge`). A merge
+  builds the tree with `git merge-tree`, never a working tree, and moves the
+  branch only if neither it nor the patch moved since the review.
 
 Without the secret gitweb stays read-only and never runs `receive-pack`. Keep
 `/_forge/` off the public internet: expose only the clone and push paths.
