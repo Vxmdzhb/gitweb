@@ -1392,7 +1392,7 @@ impl Server {
                 None,
             )),
             Route::Home => self.handle_repo_list(req, &params),
-            Route::ReposJson => self.api_repos(),
+            Route::ReposJson => self.api_repos(None),
             Route::ReceivePack { repo } => {
                 // With clone serving disabled every RPC endpoint simply 404s, as
                 // if it never existed; browsing is unaffected.
@@ -1417,7 +1417,7 @@ impl Server {
             }
             Route::SearchJson => {
                 *action = "search.json";
-                self.api_search_all(&params)
+                self.api_search_all(&params, None)
             }
             Route::UploadPack { repo } => {
                 if !self.config.enable_clone {
@@ -1589,12 +1589,36 @@ impl Server {
     // Handlers
     // ------------------------------------------------------------------ //
 
+    fn listed_repos(&self, site_public: Option<&str>) -> Result<Vec<Repo>, GitError> {
+        let mut repos = discover_repos(&self.config.root)?;
+        let managed = |r: &Repo| {
+            r.path.as_path().join(forge::OWNED_MARKER).is_file()
+                || forge::is_mirror(r.path.as_path())
+        };
+        let public: std::collections::HashSet<String> = match site_public {
+            Some(names) => names.split(',').map(str::to_owned).collect(),
+            None => {
+                let names: Vec<_> = repos
+                    .iter()
+                    .filter(|r| managed(r))
+                    .map(|r| r.name.clone())
+                    .collect();
+                self.forge
+                    .as_ref()
+                    .map(|f| f.public_dirs(&names))
+                    .unwrap_or_default()
+            }
+        };
+        repos.retain(|r| !managed(r) || public.contains(&r.name));
+        Ok(repos)
+    }
+
     fn handle_repo_list(
         &self,
         req: &Request<'_>,
         params: &[(String, String)],
     ) -> Result<Resp, GitError> {
-        let mut repos = discover_repos(&self.config.root)?;
+        let mut repos = self.listed_repos(None)?;
         let q = param(params, "q").trim().to_string();
         if !q.is_empty() {
             let needle = q.to_lowercase();
@@ -2588,6 +2612,8 @@ impl Server {
         let root = &self.config.root;
         let name = field("name");
         match op {
+            "listedrepos" => return self.api_repos(Some(param(&form, "public"))),
+            "listedsearch" => return self.api_search_all(&form, Some(param(&form, "public"))),
             "create" => forge::create(root, &name, &field("description"))?,
             "describe" => forge::describe(root, &name, &field("description"))?,
             "delete" => forge::delete(root, &name)?,

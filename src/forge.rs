@@ -196,6 +196,30 @@ impl Forge {
         Some(who)
     }
 
+    /// Which of these managed repositories the site currently lists.
+    pub fn public_dirs(&self, dirs: &[String]) -> std::collections::HashSet<String> {
+        let mut public = std::collections::HashSet::new();
+        for group in dirs.chunks(100) {
+            let names = group.join(",");
+            let body = form_encode(&[("op", "visibility"), ("repos", &names)]);
+            if let Ok((200, reply)) = http_post(
+                &self.config.auth_url,
+                &self.config.secret,
+                "application/x-www-form-urlencoded",
+                body.as_bytes(),
+                CALLBACK_TIMEOUT,
+            ) {
+                public.extend(
+                    String::from_utf8_lossy(&reply)
+                        .lines()
+                        .filter(|name| group.iter().any(|dir| dir == name))
+                        .map(str::to_owned),
+                );
+            }
+        }
+        public
+    }
+
     /// Tell the site about a push, in the background.
     pub fn notify(&self, repo: &str, user: &str, updates: &[RefUpdate]) {
         if self.config.hook_url.is_empty() || updates.is_empty() {
@@ -474,6 +498,10 @@ pub fn create(root: &Path, name: &str, description: &str) -> Result<(), GitError
             "that repository already exists".to_string(),
         ));
     }
+    std::fs::create_dir(&dir)
+        .map_err(|e| GitError::Failed(format!("cannot reserve repository: {e}")))?;
+    std::fs::write(dir.join(OWNED_MARKER), "")
+        .map_err(|e| GitError::Failed(format!("cannot mark the repository: {e}")))?;
     run_plain(
         &[
             "init".as_ref(),
@@ -488,8 +516,7 @@ pub fn create(root: &Path, name: &str, description: &str) -> Result<(), GitError
     // Fresh repositories carry sample hooks; hooks never run here, but nothing
     // that could run belongs in a repository the site manages.
     let _ = std::fs::remove_dir_all(dir.join("hooks"));
-    std::fs::write(dir.join(OWNED_MARKER), "")
-        .map_err(|e| GitError::Failed(format!("cannot mark the repository: {e}")))?;
+
     write_description(&dir, description)
 }
 
@@ -609,6 +636,10 @@ pub fn mirror(
             "that repository already exists".to_string(),
         ));
     }
+    std::fs::create_dir(&dir)
+        .map_err(|e| GitError::Failed(format!("cannot reserve repository: {e}")))?;
+    std::fs::write(dir.join(MIRROR_MARKER), format!("{url}\n"))
+        .map_err(|e| GitError::Failed(format!("cannot mark the mirror: {e}")))?;
     run_plain(
         &[
             "init".as_ref(),
@@ -635,8 +666,7 @@ pub fn mirror(
     set("remote.origin.url", url)?;
     set("remote.origin.fetch", "+refs/*:refs/*")?;
     set("remote.origin.mirror", "true")?;
-    std::fs::write(dir.join(MIRROR_MARKER), format!("{url}\n"))
-        .map_err(|e| GitError::Failed(format!("cannot mark the mirror: {e}")))?;
+
     write_description(&dir, description)?;
     let proxy = config.mirror_proxy.clone();
     thread::spawn(move || {

@@ -86,7 +86,13 @@ fn fake_site() -> (u16, Arc<Mutex<Seen>>) {
             let reply = if head.starts_with("POST /auth ") {
                 s2.lock().unwrap().auth.push(body.to_string());
                 let fields: Vec<&str> = body.split('&').collect();
-                if secret_ok && fields.contains(&"user=alice") && fields.contains(&"token=tok") {
+                if secret_ok && fields.contains(&"op=visibility") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nalice.proj\n"
+                        .to_string()
+                } else if secret_ok
+                    && fields.contains(&"user=alice")
+                    && fields.contains(&"token=tok")
+                {
                     // Chunked, as PHP behind nginx often answers.
                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nalice\n\r\n0\r\n\r\n".to_string()
                 } else {
@@ -293,6 +299,17 @@ async fn push_create_mirror_and_search() {
         std::fs::read_to_string(clone.join("hello.txt")).unwrap(),
         "a needle in a haystack\n"
     );
+
+    // A managed repository absent from the site's public list remains readable by name.
+    assert_eq!(admin(port, "create", SECRET, "name=bob.unlisted").0, 200);
+    assert!(!http_get(port, "/").contains("bob.unlisted"));
+    assert!(!http_get(port, "/repos.json").contains("bob.unlisted"));
+    assert!(http_get(port, "/bob.unlisted/summary.json").starts_with("HTTP/1.1 200"));
+    assert!(!admin(port, "listedrepos", SECRET, "public=alice.proj")
+        .1
+        .contains("bob.unlisted"));
+    let hidden = http_get(port, "/search.json?q=needle&repos=bob.unlisted");
+    assert!(hidden.contains("\"searched\":0"), "{hidden}");
 
     // Code search across repositories.
     let found = http_get(port, "/search.json?q=needle");

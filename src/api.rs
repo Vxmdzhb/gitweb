@@ -21,9 +21,9 @@
 
 use super::{page_param, param, Request, Resp, Server};
 use crate::gitcmd::{
-    blame, branches, commit_count, commit_meta, commit_patch, default_branch, discover_repos,
-    is_binary, list_tree, log, read_blob, releases, resolve_commit, search_code_with, stat_object,
-    tags, valid_path, GitError, Repo, SafePath, SafeQuery, SafeRef,
+    blame, branches, commit_count, commit_meta, commit_patch, default_branch, is_binary, list_tree,
+    log, read_blob, releases, resolve_commit, search_code_with, stat_object, tags, valid_path,
+    GitError, Repo, SafePath, SafeQuery, SafeRef,
 };
 
 /// The most of a file `blob.json` returns; the rest is reported as truncated.
@@ -118,8 +118,8 @@ impl Server {
     }
 
     /// `/repos.json`.
-    pub(super) fn api_repos(&self) -> Result<Resp, GitError> {
-        let repos = discover_repos(&self.config.root)?;
+    pub(super) fn api_repos(&self, public: Option<&str>) -> Result<Resp, GitError> {
+        let repos = self.listed_repos(public)?;
         let rows: Vec<String> = repos
             .iter()
             .map(|r| {
@@ -440,7 +440,11 @@ impl Server {
     /// 100, at most `SEARCH_TOTAL_MAX`) in all; repositories are searched one
     /// after another until `SEARCH_DEADLINE` has passed. `truncated` says some
     /// cap cut the list short.
-    pub(super) fn api_search_all(&self, params: &[(String, String)]) -> Result<Resp, GitError> {
+    pub(super) fn api_search_all(
+        &self,
+        params: &[(String, String)],
+        public: Option<&str>,
+    ) -> Result<Resp, GitError> {
         let q = param(params, "q");
         let Some(query) = SafeQuery::parse(q) else {
             return Err(GitError::BadRequest("invalid search".to_string()));
@@ -458,7 +462,7 @@ impl Server {
         let mut rows: Vec<String> = Vec::new();
         let mut truncated = false;
         let mut searched = 0usize;
-        for repo in discover_repos(&self.config.root)? {
+        for repo in self.listed_repos(public)? {
             if !wanted.is_empty() && !wanted.contains(&repo.name.as_str()) {
                 continue;
             }

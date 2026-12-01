@@ -236,9 +236,31 @@ fn branch_ref(branch: &str) -> Result<String, GitError> {
     Ok(format!("refs/heads/{branch}"))
 }
 
+// The fetch lease serializes staging in this repository. A published ref
+// is immutable, including retries after a lost HTTP response or database error.
+fn publish_revision(
+    dir: &Path,
+    number: u32,
+    revision: u32,
+    sha: String,
+) -> Result<String, GitError> {
+    if revision > 1 && resolve(dir, &revision_ref(number, revision - 1)).as_ref() == Some(&sha) {
+        return Ok(sha); // unchanged: leave the next number available
+    }
+    run(
+        dir,
+        &[],
+        &["update-ref", &revision_ref(number, revision), &sha, ""],
+        &[],
+        STEP_TIMEOUT,
+        4096,
+        true,
+    )?;
+    Ok(sha)
+}
+
 /// Fetch the source branch as revision `revision` of patch `number` in `name`,
-/// and return the commit it points at. A revision already there is replaced
-/// only if it is the newest one asked for again.
+/// and return the commit it points at. A retry returns the already-published head.
 ///
 /// # Errors
 /// [`GitError::BadRequest`] for a bad name, number, branch or address, or a
@@ -254,7 +276,27 @@ pub fn fetch(
 ) -> Result<String, GitError> {
     check_numbers(number, revision)?;
     let dir = target_dir(root, name)?;
-    let dest = format!("+{}:{}", "{SRC}", revision_ref(number, revision));
+    let _lease = crawlcore::storefile::WriterLease::acquire(dir.join("forge-patch-fetch"))
+        .map_err(|e| GitError::Failed(format!("cannot reserve a patch fetch: {e}")))?;
+    let dest = revision_ref(number, revision);
+    if let Some(head) = resolve(&dir, &dest) {
+        if revision == 1
+            || resolve(&dir, &revision_ref(number, revision - 1)).as_ref() != Some(&head)
+        {
+            return Ok(head);
+        }
+        // Older versions created a ref even for a no-change update, which the
+        // site never recorded. Release that unused number under the fetch lease.
+        run(
+            &dir,
+            &[],
+            &["update-ref", "-d", &dest, &head],
+            &[],
+            STEP_TIMEOUT,
+            4096,
+            true,
+        )?;
+    }
     let (pre, from, src_ref): (Vec<String>, String, String) = match source {
         Source::Local { repo, branch } => {
             let src_ref = branch_ref(branch)?;
@@ -262,16 +304,7 @@ pub fn fetch(
                 // the target's own branch: no fetch, just point the revision at it
                 let sha = resolve(&dir, &src_ref)
                     .ok_or_else(|| GitError::NotFound("no such branch".to_string()))?;
-                run(
-                    &dir,
-                    &[],
-                    &["update-ref", &revision_ref(number, revision), &sha],
-                    &[],
-                    STEP_TIMEOUT,
-                    4096,
-                    true,
-                )?;
-                return Ok(sha);
+                return publish_revision(&dir, number, revision, sha);
             }
             let src = gitcmd::resolve_repo(root, repo)?;
             let pre = vec![
@@ -316,7 +349,8 @@ pub fn fetch(
     let mut pre = pre;
     pre.extend(["-c".to_string(), "fetch.fsckObjects=true".to_string()]);
     let pre_refs: Vec<&str> = pre.iter().map(String::as_str).collect();
-    let refspec = dest.replace("{SRC}", &src_ref);
+    let staging = "refs/forge-staging/patch-fetch";
+    let refspec = format!("+{src_ref}:{staging}");
     run(
         &dir,
         &pre_refs,
@@ -335,8 +369,19 @@ pub fn fetch(
         64 * 1024,
         true,
     )?;
-    resolve(&dir, &revision_ref(number, revision))
-        .ok_or_else(|| GitError::NotFound("the branch fetched no commit".to_string()))
+    let head = resolve(&dir, staging)
+        .ok_or_else(|| GitError::NotFound("the branch fetched no commit".to_string()))?;
+    let result = publish_revision(&dir, number, revision, head);
+    run(
+        &dir,
+        &[],
+        &["update-ref", "-d", staging],
+        &[],
+        STEP_TIMEOUT,
+        4096,
+        true,
+    )?;
+    result
 }
 
 fn count(dir: &Path, range: &str) -> u64 {

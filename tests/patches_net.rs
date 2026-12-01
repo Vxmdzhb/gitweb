@@ -157,6 +157,12 @@ async fn review_and_merge_a_patch() {
         "patchfetch",
         &format!("{q}&revision=2&from=bob.proj&branch=feature"),
     );
+    let (_, retry) = admin(
+        port,
+        "patchfetch",
+        &format!("{q}&revision=1&from=bob.proj&branch=feature"),
+    );
+    assert_eq!(field(&retry, "head"), head1);
     let head2 = field(&body, "head");
     assert_ne!(head1, head2);
     assert_eq!(
